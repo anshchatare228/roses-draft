@@ -1,0 +1,1402 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Realistic Rose Point-Lines</title>
+    <style>
+        html,
+        body {
+            margin: 0;
+            height: 100%;
+            background: #030102;
+            overflow: hidden;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        canvas {
+            position: fixed;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+            cursor: grab;
+            touch-action: none;
+        }
+
+        canvas:active {
+            cursor: grabbing;
+        }
+
+        .hint {
+            position: fixed;
+            right: 14px;
+            bottom: 12px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: rgba(255, 218, 224, 0.34);
+            font: 11px/1.4 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            letter-spacing: 0.04em;
+            z-index: 10;
+        }
+
+        .hint span {
+            pointer-events: none;
+        }
+
+        .replay-btn {
+            background: rgba(255, 190, 200, 0.08);
+            border: 1px solid rgba(255, 190, 200, 0.22);
+            color: rgba(255, 224, 230, 0.72);
+            font: inherit;
+            padding: 3px 9px;
+            border-radius: 999px;
+            cursor: pointer;
+            transition: background 0.2s, color 0.2s, border-color 0.2s;
+        }
+
+        .replay-btn:hover {
+            background: rgba(255, 140, 160, 0.18);
+            border-color: rgba(255, 190, 200, 0.45);
+            color: #fff;
+        }
+    </style>
+</head>
+
+<body>
+    <canvas id="gl"></canvas>
+    <div class="hint">
+        <span>flower idhar udhar bhi hota hai</span>
+        <button class="replay-btn" id="replayBtn" type="button">Replay</button>
+    </div>
+    <script>
+        const TAU = Math.PI * 2;
+        const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+        const cv = document.getElementById('gl');
+        const gl = cv.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+
+        if (!gl) {
+            document.body.innerHTML =
+                '<h2 style="color:white;padding:30px;font-family:system-ui">WebGL is not supported or could not initialize.</h2>';
+            throw new Error("WebGL context initialization failed");
+        }
+
+        window.onerror = function (message, source, lineno, colno, error) {
+            document.body.innerHTML = `
+                <div style="background:#160808;color:white;padding:25px;font-family:monospace">
+                    <h2>Rendering Error</h2>
+                    <pre>${message}\nLine: ${lineno}\n${error?.stack || ""}</pre>
+                </div>
+            `;
+        };
+
+        // Deterministic PRNG for reproducible botanical detail
+        let _s = 20261110;
+        function rand() {
+            _s = (_s * 1664525 + 1013904223) >>> 0;
+            return _s / 4294967296;
+        }
+        const rnd = (a, b) => a + rand() * (b - a);
+        const clamp = (x, a = 0, b = 1) => (x < a ? a : x > b ? b : x);
+        const smooth = (a, b, x) => {
+            x = clamp((x - a) / (b - a));
+            return x * x * (3 - 2 * x);
+        };
+        const mix3 = (a, b, t) => [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t
+        ];
+        const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+        const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        const scale3 = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+        const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        const cross = (a, b) => [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]
+        ];
+        const norm = v => {
+            const l = Math.hypot(v[0], v[1], v[2]) || 1;
+            return [v[0] / l, v[1] / l, v[2] / l];
+        };
+
+        const LIGHT = norm([-0.42, 0.70, 0.72]);
+        const FILL_LIGHT = norm([0.78, 0.24, 0.68]);
+        const BACK_LIGHT = norm([0.18, 0.38, -0.90]);
+        const RIM_LIGHT = norm([0.45, 0.45, -0.78]);
+
+        // Vertex format: [pos(3), col(3), vec(3), seed(1), flag(1), birth(1)] = 12 floats (48 bytes)
+        // flag values:
+        //   0.0  = standard flow surface/line (stems, leaves, veins, conn)
+        //   0.25 = breathing/unfurling rose petal point or petal vein
+        //   0.50 = glossy specular/dew glint
+        //   0.75 = HAIR base vertex
+        //   1.00 = HAIR animated tip vertex
+        //   2.00 = ambient drifting pollen mote
+        let PTS = [];
+        const PTS_STEM = [];
+        const PTS_LEAF = [];
+        const PTS_BUD = [];
+        const PTS_R0 = [];
+        const PTS_R1 = [];
+        const PTS_R2 = [];
+        const VEIN = [];
+        const HAIR = [];
+        const CONN = [];
+        const MOTE = [];
+        const surfSamples = [];
+
+        function put(arr, p, c, v, seed, flag, birth = 0) {
+            arr.push(p[0], p[1], p[2], c[0], c[1], c[2], v[0], v[1], v[2], seed, flag, birth);
+        }
+
+        function putSeg(arr, a, b, ca, cb, va, vb, seed, flagA = 0, flagB = 0, birth = 0) {
+            put(arr, a, ca, va, seed, flagA, birth);
+            put(arr, b, cb, vb, seed, flagB, birth);
+        }
+
+        function frame(center, axis) {
+            const Z = norm(axis);
+            let X = cross([0, 1, 0], Z);
+            if (Math.hypot(X[0], X[1], X[2]) < 1e-3) X = [1, 0, 0];
+            X = norm(X);
+            const Y = cross(Z, X);
+            return {
+                Z,
+                pt: p => [
+                    center[0] + X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2],
+                    center[1] + X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2],
+                    center[2] + X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]
+                ],
+                dir: p => [
+                    X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2],
+                    X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2],
+                    X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]
+                ]
+            };
+        }
+
+        const PETAL_PALETTE = {
+            coreShadow: [0.10, 0.004, 0.018],
+            deepVelvet: [0.38, 0.008, 0.032],
+            midCrimson: [0.76, 0.022, 0.062],
+            brightScarlet: [0.96, 0.065, 0.125],
+            backlitRuby: [1.0, 0.19, 0.24],
+            edgeHighlight: [1.0, 0.38, 0.42]
+        };
+
+        function addDewDrop(worldPos, worldNormal, radius, birth = 0) {
+            const df = frame(worldPos, worldNormal);
+            const count = 26;
+            for (let i = 0; i < count; i++) {
+                const u = rand();
+                const phi = rand() * TAU;
+                const theta = Math.acos(1 - u * 0.88);
+                const sinT = Math.sin(theta);
+                const local = [
+                    radius * sinT * Math.cos(phi),
+                    radius * sinT * Math.sin(phi),
+                    radius * Math.cos(theta) * 0.72 + radius * 0.08
+                ];
+                const wp = df.pt(local);
+                const wn = norm(df.dir([sinT * Math.cos(phi), sinT * Math.sin(phi), Math.cos(theta)]));
+                const halfVec = norm(add3(LIGHT, [0, 0, 1]));
+                const spec = Math.pow(Math.max(0, dot(wn, halfVec)), 36.0);
+                const rim = Math.pow(1 - Math.abs(wn[2]), 2.2);
+
+                let col;
+                if (spec > 0.38) {
+                    col = [0.98, 0.94, 0.96];
+                } else if (dot(wn, LIGHT) < -0.15) {
+                    // Refractive caustic glow on opposite side of droplet
+                    col = mix3([0.45, 0.04, 0.07], [0.95, 0.24, 0.28], rim);
+                } else {
+                    col = mix3([0.14, 0.02, 0.03], [0.78, 0.52, 0.56], rim * 0.65);
+                }
+                put(PTS, wp, col, [0, 0, 0], rand(), spec > 0.4 ? 0.5 : 0.25, birth);
+            }
+        }
+
+        /**
+         * Adds a botanically sculpted obovate rose petal with spiral imbrication,
+         * rolled recurve upper margin, delicate cleft notch, veins, and edge lines.
+         */
+        function addRosePetal(fr, opts) {
+            const {
+                az, baseR, baseZ, L, W, pitch, cupAmt, recurveAmt,
+                imbricate, layerProgress, count, hasNotch, isBud, dewDrops,
+                revealBase = 1.8
+            } = opts;
+
+            const ca = Math.cos(az);
+            const sa = Math.sin(az);
+            const Ur = [ca, sa, 0];
+            const Us = [-sa, ca, 0];
+
+            const sp = Math.sin(pitch);
+            const cp = Math.cos(pitch);
+            // Eu points base->tip; En points outward away from rose center
+            const Eu = [sp * Ur[0], sp * Ur[1], cp];
+            const En = [cp * Ur[0], cp * Ur[1], -sp];
+
+            const phaseA = rand() * TAU;
+            const phaseB = rand() * TAU;
+            const ruffleAmp = L * (0.008 + 0.022 * layerProgress);
+            const curlDir = isBud ? -1.0 : 1.0;
+
+            const evalPos = (u, v) => {
+                const av = Math.abs(v);
+                // Obovate rose petal silhouette: narrow claw widening to broad rounded shoulders
+                const shoulder = Math.sin(Math.min(1, u / 0.78) * Math.PI * 0.5);
+                const width = W * (0.16 + 0.84 * Math.pow(Math.max(0, shoulder), 0.72)) *
+                    (1.0 - 0.10 * smooth(0.76, 1.0, u));
+
+                // Rounded upper arc + subtle heart cleft notch at top center
+                const tipArc = Math.sqrt(Math.max(0.03, 1.0 - 0.60 * v * v));
+                const cleft = hasNotch ? 1.0 - 0.055 * Math.exp(-v * v * 24.0) * smooth(0.75, 1.0, u) : 1.0;
+                const spineLen = L * u * tipArc * cleft;
+
+                // Spiral imbricate overlap so one edge tucks smoothly inside its neighbor
+                const spiralOffset = imbricate * v * (1.0 - 0.35 * u) * L;
+                const side = v * width;
+
+                // Deep transverse bowl cup + subtle central keel
+                const cup = L * cupAmt * (1.0 - 0.30 * u) * (v * v * 0.85 + 0.15 * Math.pow(av, 3.0));
+                // Signature rolled upper margin / recurve lip on outer petals
+                const lipCurve = Math.pow(smooth(0.54, 1.0, u), 1.65);
+                const cornerRoll = 0.42 + 0.58 * Math.pow(av, 1.3);
+                const recurve = curlDir * L * recurveAmt * lipCurve * cornerRoll;
+                // Organic edge micro-ruffle
+                const ruffle = ruffleAmp * smooth(0.52, 1.0, u) *
+                    (Math.sin(v * 5.2 + phaseA) * 0.65 + Math.sin(v * 11.4 + phaseB) * 0.35);
+
+                const normalShift = -cup - spiralOffset + recurve + ruffle;
+
+                return [
+                    baseR * Ur[0] + Eu[0] * spineLen + Us[0] * side + En[0] * normalShift,
+                    baseR * Ur[1] + Eu[1] * spineLen + Us[1] * side + En[1] * normalShift,
+                    baseZ + Eu[2] * spineLen + Us[2] * side + En[2] * normalShift
+                ];
+            };
+
+            const evalNormal = (u, v) => {
+                const e = 0.003;
+                const u0 = Math.max(0, u - e), u1 = Math.min(1, u + e);
+                const v0 = Math.max(-1, v - e), v1 = Math.min(1, v + e);
+                const du = sub3(evalPos(u1, v), evalPos(u0, v));
+                const dv = sub3(evalPos(u, v1), evalPos(u, v0));
+                // du x dv faces the inner/upper (adaxial) petal face
+                return norm(cross(du, dv));
+            };
+
+            const shadePoint = (u, v, localPos, localNormal) => {
+                const av = Math.abs(v);
+                const wp = fr.pt(localPos);
+                const wn = norm(fr.dir(localNormal));
+
+                // Two-sided illumination: adaxial face vs curled-back abaxial underside + 360° back-fill
+                const ndl = dot(wn, LIGHT);
+                const frontDiff = Math.max(0, ndl);
+                const backDiff = Math.max(0, -ndl) * 0.38;
+                const fill = Math.max(0, dot(wn, FILL_LIGHT)) * 0.30 + Math.max(0, -dot(wn, FILL_LIGHT)) * 0.16;
+                const backLight = Math.max(0, dot(wn, BACK_LIGHT)) * 0.30 + Math.max(0, -dot(wn, BACK_LIGHT)) * 0.10;
+
+                // Grazing velvet sheen (conical epidermal micro-cells)
+                const viewDot = Math.abs(wn[2]);
+                const velvet = Math.pow(1.0 - viewDot, 2.0) * (0.16 + 0.26 * smooth(0.22, 1.0, u));
+                // Translucent backlit rim / subsurface scattering through thin petal edges
+                const rimMask = Math.pow(1.0 - viewDot, 2.2) * (0.40 + 0.60 * Math.abs(dot(wn, RIM_LIGHT)));
+                const sss = Math.pow(smooth(0.42, 1.0, u), 1.45) * (0.35 + 0.65 * av) * 0.72;
+
+                // Rich fold occlusion inside inner cup, softly lifted only on outer exposed petals
+                const outerWrap = smooth(0.50, 1.0, layerProgress);
+                const coreAO = (0.22 + 0.78 * smooth(0.05, 0.58, u)) * (0.38 + 0.62 * Math.pow(layerProgress, 0.72));
+                const abaxialLift = coreAO + (0.64 - coreAO) * outerWrap * 0.34;
+
+                let col = mix3(PETAL_PALETTE.deepVelvet, PETAL_PALETTE.midCrimson,
+                    smooth(0.06, 0.52, u) * (0.42 + 0.58 * layerProgress));
+                col = mix3(col, PETAL_PALETTE.brightScarlet,
+                    smooth(0.46, 0.94, u) * (0.30 + 0.70 * layerProgress));
+                col = mix3(col, PETAL_PALETTE.coreShadow,
+                    (1.0 - smooth(0.0, 0.36, u)) * (0.86 - 0.38 * layerProgress));
+
+                // Dichotomous radiating botanical venation
+                const veinCoord = v / (0.28 + 0.72 * u);
+                const vein1 = Math.sin(veinCoord * 16.0 + Math.sin(u * 5.0) * 0.9) * 0.5 + 0.5;
+                const vein2 = Math.sin(veinCoord * 34.0 + u * 3.0) * 0.5 + 0.5;
+                const veinMask = smooth(0.12, 0.88, u) * (1.0 - smooth(0.84, 1.0, av));
+                col = mix3(col, PETAL_PALETTE.coreShadow, (vein1 * 0.65 + vein2 * 0.35) * veinMask * 0.22);
+
+                // Lip highlight & ruby subsurface edge glow
+                const edgeLip = smooth(0.84, 1.0, u) * 0.38 + smooth(0.86, 1.0, av) * 0.32;
+                col = mix3(col, PETAL_PALETTE.backlitRuby, clamp(sss * 0.40 + rimMask * 0.22));
+                col = mix3(col, PETAL_PALETTE.edgeHighlight, edgeLip * (0.28 + 0.48 * layerProgress) * (0.35 + 0.65 * Math.max(frontDiff, fill)));
+
+                const grain = 0.85 + 0.23 * rand() + (rand() < 0.028 ? 0.34 : 0);
+                const lightSum = (0.26 + 0.84 * frontDiff + backDiff + fill + backLight + velvet + rimMask * 0.42) * abaxialLift * grain;
+
+                // Outward-opening breath vector for gentle rhythmic floral breathing
+                const bAmt = L * 0.026 * smooth(0.15, 1.0, u) * (0.35 + 0.65 * layerProgress);
+                const bVec = fr.dir(scale3(add3(scale3(En, 0.74), scale3(Eu, 0.26)), bAmt));
+
+                return {
+                    wp,
+                    wn,
+                    bVec,
+                    col: [
+                        clamp(col[0] * lightSum, 0, 1),
+                        clamp(col[1] * lightSum, 0, 1),
+                        clamp(col[2] * lightSum, 0, 1)
+                    ]
+                };
+            };
+
+            const petalBirth = u => revealBase + layerProgress * 1.35 + u * 0.42;
+
+            // 1. Stratified surface sampling (area-biased toward outer broad margins)
+            const surfCount = Math.floor(count * 0.80);
+            for (let i = 0; i < surfCount; i++) {
+                const u = Math.pow(rand(), 0.56);
+                const rawV = rnd(-1, 1);
+                const v = Math.sign(rawV) * Math.pow(Math.abs(rawV), 0.92);
+                const P = evalPos(u, v);
+                const N = evalNormal(u, v);
+                const s = shadePoint(u, v, P, N);
+                put(PTS, s.wp, s.col, s.bVec, rand(), 0.25, petalBirth(u));
+                if (i % 15 === 0) surfSamples.push({ p: s.wp, c: s.col, kind: 'rose' });
+            }
+
+            // 2. High-density rolled edge & outer lip points for crisp petal separation
+            const rimCount = count - surfCount;
+            for (let i = 0; i < rimCount; i++) {
+                let u, v;
+                if (rand() < 0.68) {
+                    u = 0.74 + 0.26 * Math.pow(rand(), 0.55);
+                    v = rnd(-1, 1);
+                } else {
+                    u = 0.16 + 0.84 * rand();
+                    v = (rand() < 0.5 ? -1 : 1) * (0.84 + 0.16 * rand());
+                }
+                const P = evalPos(u, v);
+                const N = evalNormal(u, v);
+                const s = shadePoint(u, v, P, N);
+                put(PTS, s.wp, s.col, s.bVec, rand(), 0.25, petalBirth(u));
+            }
+
+            // 3. Delicate continuous contour & vein lines ("Point-Lines" detail)
+            const lineIntensity = 0.45 + 0.55 * smooth(0.18, 0.55, layerProgress);
+            const marginSteps = 34;
+            for (let k = 0; k < marginSteps; k++) {
+                const t0 = k / marginSteps;
+                const t1 = (k + 1) / marginSteps;
+                const v0 = -1 + 2 * t0;
+                const v1 = -1 + 2 * t1;
+                const p0 = evalPos(0.995, v0), p1 = evalPos(0.995, v1);
+                const s0 = shadePoint(0.995, v0, p0, evalNormal(0.995, v0));
+                const s1 = shadePoint(0.995, v1, p1, evalNormal(0.995, v1));
+                const boost0 = scale3(mix3(s0.col, PETAL_PALETTE.edgeHighlight, 0.22 * lineIntensity), 0.95 * lineIntensity);
+                const boost1 = scale3(mix3(s1.col, PETAL_PALETTE.edgeHighlight, 0.22 * lineIntensity), 0.95 * lineIntensity);
+                putSeg(VEIN, s0.wp, s1.wp, boost0, boost1, s0.bVec, s1.bVec, rand(), 0.25, 0.25, petalBirth(0.995));
+            }
+            for (const sideSgn of [-1, 1]) {
+                for (let k = 0; k < 10; k++) {
+                    const u0 = 0.45 + (k / 10) * 0.545;
+                    const u1 = 0.45 + ((k + 1) / 10) * 0.545;
+                    const vSide = sideSgn * 0.992;
+                    const s0 = shadePoint(u0, vSide, evalPos(u0, vSide), evalNormal(u0, vSide));
+                    const s1 = shadePoint(u1, vSide, evalPos(u1, vSide), evalNormal(u1, vSide));
+                    putSeg(VEIN, s0.wp, s1.wp, s0.col, s1.col, s0.bVec, s1.bVec, rand(), 0.25, 0.25, petalBirth(u1));
+                }
+            }
+
+            // Fine internal radiating vein lines
+            const numVeins = 7;
+            for (let j = 0; j < numVeins; j++) {
+                const vBase = -0.74 + (j / (numVeins - 1)) * 1.48;
+                const vSteps = 8;
+                for (let k = 0; k < vSteps; k++) {
+                    const u0 = 0.22 + (k / vSteps) * 0.70;
+                    const u1 = 0.22 + ((k + 1) / vSteps) * 0.70;
+                    const s0 = shadePoint(u0, vBase, evalPos(u0, vBase), evalNormal(u0, vBase));
+                    const s1 = shadePoint(u1, vBase, evalPos(u1, vBase), evalNormal(u1, vBase));
+                    const c0 = mix3(PETAL_PALETTE.deepVelvet, PETAL_PALETTE.brightScarlet, u0 * 0.75 * layerProgress);
+                    const c1 = mix3(PETAL_PALETTE.deepVelvet, PETAL_PALETTE.brightScarlet, u1 * 0.75 * layerProgress);
+                    putSeg(VEIN, s0.wp, s1.wp, c0, c1, s0.bVec, s1.bVec, rand(), 0.25, 0.25, petalBirth(u1));
+                }
+            }
+
+            // 4. Luminous rim cilia filaments ("breathing" fine edge aura)
+            const nHair = Math.floor(count * 0.044);
+            for (let i = 0; i < nHair; i++) {
+                const onTop = rand() < 0.55;
+                const u = onTop ? rnd(0.76, 0.99) : rnd(0.32, 0.96);
+                const v = onTop ? rnd(-0.94, 0.94) : (rand() < 0.5 ? -0.98 : 0.98);
+                const wp = fr.pt(evalPos(u, v));
+                const localDir = norm([
+                    Ur[0] * 0.45 + Us[0] * v * 0.4 + rnd(-0.42, 0.42),
+                    Ur[1] * 0.45 + Us[1] * v * 0.4 + rnd(-0.42, 0.42),
+                    0.35 + rnd(-0.2, 0.5)
+                ]);
+                const wDir = fr.dir(localDir);
+                const len = L * rnd(0.016, 0.040);
+                const V = scale3(wDir, len);
+                const seed = rand();
+                putSeg(HAIR, wp, wp, [0.95, 0.28, 0.36], [1.0, 0.65, 0.72], V, V, seed, 0.75, 1.0, petalBirth(u) + 0.30);
+            }
+
+            // 5. Optional micro dew droplets on sunlit outer petals
+            if (dewDrops && dewDrops > 0) {
+                for (let d = 0; d < dewDrops; d++) {
+                    const du = rnd(0.60, 0.86);
+                    const dv = rnd(-0.55, 0.55);
+                    const P = evalPos(du, dv);
+                    const N = evalNormal(du, dv);
+                    const wp = fr.pt(P);
+                    const wn = norm(fr.dir(N));
+                    addDewDrop(wp, wn, L * rnd(0.014, 0.022), petalBirth(du) + 0.45);
+                }
+            }
+        }
+
+        /**
+         * Builds the swollen floral receptacle (urn) + 5 serrated/barbed sepals.
+         */
+        function addReceptacleAndCalyx(fr, L, isBud, revealBase = 1.45) {
+            const darkSep = [0.09, 0.25, 0.045];
+            const midSep = [0.22, 0.44, 0.095];
+            const tipSep = [0.40, 0.56, 0.14];
+            const blush = [0.46, 0.14, 0.11];
+
+            // 1. Urn-shaped receptacle below petal attachment
+            const recH = L * 0.20;
+            const recPts = isBud ? 1100 : 1500;
+            for (let i = 0; i < recPts; i++) {
+                const s = rand(); // 0 = bottom stem join, 1 = top collar
+                const th = rand() * TAU;
+                const urn = 0.024 + 0.066 * Math.pow(Math.sin(Math.PI * Math.pow(s, 0.72)), 0.78);
+                const r = L * urn;
+                const z = -recH * (1.0 - s) + L * 0.01 * s;
+                const p = fr.pt([r * Math.cos(th), r * Math.sin(th), z]);
+                const n = fr.dir(norm([Math.cos(th), Math.sin(th), (0.55 - s) * 0.5]));
+                const diff = Math.max(0, dot(n, LIGHT)) * 0.85 + Math.max(0, dot(n, FILL_LIGHT)) * 0.45;
+                const spec = Math.pow(Math.max(0, dot(n, norm(add3(LIGHT, [0, 0, 0.6])))), 12.0);
+                let c = mix3(darkSep, midSep, 0.25 + 0.65 * s);
+                c = mix3(c, blush, smooth(0.4, 1.0, s) * 0.24);
+                const sh = (0.38 + 0.75 * diff + spec * 0.30) * rnd(0.86, 1.14);
+                put(PTS, p, [clamp(c[0] * sh), clamp(c[1] * sh), clamp(c[2] * sh)], [0, 0, 0], rand(), 0, revealBase + s * 0.30);
+            }
+
+            // 2. Five arched acuminate sepals with tiny foliar barbs
+            const numSepals = 5;
+            const base = rnd(0, TAU);
+            for (let s = 0; s < numSepals; s++) {
+                const az = base + (s * TAU) / numSepals + rnd(-0.12, 0.12);
+                const ca = Math.cos(az), sa = Math.sin(az);
+                const sL = L * (isBud ? rnd(0.76, 0.90) : rnd(0.40, 0.52));
+                const sW = L * (isBud ? 0.095 : 0.075);
+                const count = isBud ? 950 : 780;
+
+                const evalSepal = (u, v) => {
+                    // Elongated lance with small foliar side barbs on 3 of the 5 sepals (botanical quincuncial calyx)
+                    const barb = (s % 2 === 0)
+                        ? 1.0 + 0.36 * Math.exp(-Math.pow((u - 0.52) * 8.0, 2)) + 0.28 * Math.exp(-Math.pow((u - 0.72) * 9.0, 2))
+                        : 1.0;
+                    const taper = Math.pow(1.0 - Math.pow(u, 1.25), 0.72) * Math.sin(Math.PI * Math.pow(u * 0.92 + 0.04, 0.45));
+                    const width = sW * taper * barb;
+                    const side = v * width;
+
+                    if (isBud) {
+                        const r = L * (0.074 + 0.175 * Math.sin(Math.PI * Math.pow(u * 0.80, 0.72))) +
+                            (u > 0.58 ? Math.pow((u - 0.58) / 0.42, 1.65) * 0.22 * L : 0);
+                        const z = u * sL * 0.82;
+                        return [ca * r - sa * side, sa * r + ca * side, z];
+                    } else {
+                        const r = L * 0.070 + sL * u * 0.88;
+                        const archZ = -L * 0.015 + sL * (0.14 * Math.sin(u * Math.PI * 0.85) - 0.42 * u * u);
+                        const cup = L * 0.015 * v * v;
+                        return [ca * r - sa * side, sa * r + ca * side, archZ + cup];
+                    }
+                };
+
+                for (let i = 0; i < count; i++) {
+                    const u = Math.pow(rand(), 0.85);
+                    const v = rnd(-1, 1);
+                    const P = evalSepal(u, v);
+                    const wp = fr.pt(P);
+                    const wn = fr.dir(norm([ca * (isBud ? 0.8 : 0.2), sa * (isBud ? 0.8 : 0.2), isBud ? 0.25 : 0.85]));
+                    const diff = Math.max(0, dot(wn, LIGHT)) * 0.85 + Math.max(0, dot(wn, FILL_LIGHT)) * 0.45;
+                    let c = mix3(darkSep, midSep, 0.2 + 0.6 * u);
+                    c = mix3(c, tipSep, smooth(0.55, 1.0, u) * 0.65);
+                    c = mix3(c, blush, smooth(0.7, 1.0, Math.abs(v)) * 0.35);
+                    const sh = (0.38 + 0.74 * diff) * rnd(0.86, 1.14);
+                    const bTime = revealBase + 0.22 + u * 0.45;
+                    put(PTS, wp, [clamp(c[0] * sh), clamp(c[1] * sh), clamp(c[2] * sh)], [0, 0, 0], rand(), 0, bTime);
+
+                    if (i % 34 === 0 && Math.abs(v) > 0.65) {
+                        const d = scale3(fr.dir(norm([ca, sa, 0.5])), L * 0.028);
+                        const seed = rand();
+                        putSeg(HAIR, wp, wp, [0.35, 0.55, 0.18], [0.75, 0.88, 0.42], d, d, seed, 0.75, 1.0, bTime + 0.20);
+                    }
+                }
+
+                // Sepal midrib & edge outline lines
+                for (let k = 0; k < 10; k++) {
+                    const u0 = k / 10, u1 = (k + 1) / 10;
+                    const bTime = revealBase + 0.22 + u1 * 0.45;
+                    const p0 = fr.pt(evalSepal(u0, 0)), p1 = fr.pt(evalSepal(u1, 0));
+                    putSeg(VEIN, p0, p1, midSep, tipSep, [0, 0, 0], [0, 0, 0], rand(), 0, 0, bTime);
+                    for (const sideSign of [-1, 1]) {
+                        const e0 = fr.pt(evalSepal(u0, sideSign));
+                        const e1 = fr.pt(evalSepal(u1, sideSign));
+                        putSeg(VEIN, e0, e1, darkSep, midSep, [0, 0, 0], [0, 0, 0], rand(), 0, 0, bTime);
+                    }
+                }
+            }
+        }
+
+        /**
+         * Generates a full garden rose bloom using continuous Golden-Angle spiral phyllotaxis.
+         */
+        function addRose(center, axis, L, isHero = false, revealBase = 1.65) {
+            const fr = frame(center, axis);
+            const baseAz = rnd(0, TAU);
+            addReceptacleAndCalyx(fr, L, false, revealBase - 0.28);
+
+            const totalPetals = isHero ? 40 : 36;
+            for (let i = 0; i < totalPetals; i++) {
+                const p = i / (totalPetals - 1); // 0 = tight spiral center, 1 = outer skirt
+                const az = baseAz + i * GOLDEN_ANGLE + rnd(-0.08, 0.08);
+
+                const baseR = L * (0.004 + 0.255 * Math.pow(p, 1.38));
+                const baseZ = L * (0.095 * Math.pow(1.0 - p, 1.45));
+
+                // Progressive opening from tight vertical spiral cone to gracefully reflexed outer petals
+                let pitch;
+                if (p < 0.24) {
+                    pitch = 0.09 + (p / 0.24) * 0.25;
+                } else if (p < 0.65) {
+                    pitch = 0.34 + ((p - 0.24) / 0.41) * 0.66;
+                } else {
+                    pitch = 1.00 + ((p - 0.65) / 0.35) * 0.56;
+                }
+                pitch += rnd(-0.04, 0.04);
+
+                const Lp = L * (0.19 + 0.27 * Math.pow(p, 0.62) - 0.03 * Math.pow(p, 3.0)) * rnd(0.94, 1.06);
+                const Wp = L * (0.13 + 0.17 * Math.pow(p, 0.56)) * rnd(0.94, 1.06);
+
+                const cupAmt = 0.34 - 0.18 * p;
+                const recurveAmt = p < 0.20 ? -0.08 * (1.0 - p / 0.20) : 0.03 + 0.30 * Math.pow((p - 0.20) / 0.80, 1.35);
+                const imbricate = 0.24 * (1.0 - 0.55 * p);
+                const count = Math.floor((isHero ? 1280 : 1120) + 900 * Math.sin(Math.PI * Math.pow(p, 0.7)));
+                const dew = (p > 0.55 && i % 7 === 0) ? 1 : 0;
+
+                addRosePetal(fr, {
+                    az,
+                    baseR,
+                    baseZ,
+                    L: Lp,
+                    W: Wp,
+                    pitch,
+                    cupAmt,
+                    recurveAmt,
+                    imbricate,
+                    layerProgress: p,
+                    count,
+                    hasNotch: p > 0.35,
+                    isBud: false,
+                    dewDrops: dew,
+                    revealBase
+                });
+            }
+        }
+
+        /**
+         * Generates a tightly furled rosebud clasped by arching calyx sepals.
+         */
+        function addBud(center, axis, L, revealBase = 2.10) {
+            const fr = frame(center, axis);
+            const baseAz = rnd(0, TAU);
+            addReceptacleAndCalyx(fr, L, true, revealBase - 0.30);
+
+            const totalPetals = 14;
+            for (let i = 0; i < totalPetals; i++) {
+                const p = i / (totalPetals - 1);
+                const az = baseAz + i * GOLDEN_ANGLE + rnd(-0.06, 0.06);
+                addRosePetal(fr, {
+                    az,
+                    baseR: L * (0.005 + 0.08 * p),
+                    baseZ: L * (0.10 * (1.0 - p)),
+                    L: L * (0.42 + 0.40 * p) * rnd(0.96, 1.04),
+                    W: L * (0.18 + 0.16 * p),
+                    pitch: 0.06 + 0.24 * p,
+                    cupAmt: 0.42 - 0.10 * p,
+                    recurveAmt: p > 0.72 ? 0.05 : -0.10,
+                    imbricate: 0.28,
+                    layerProgress: 0.35 + 0.60 * p,
+                    count: 920,
+                    hasNotch: false,
+                    isBud: true,
+                    dewDrops: i === totalPetals - 1 ? 1 : 0,
+                    revealBase
+                });
+            }
+        }
+
+        /**
+         * Cubic Bezier stem with parallel-transport (Bishop) tube frame and broad-based hooked prickles.
+         */
+        function addStem(P0, P1, P2, P3, rad) {
+            const evalB = t => {
+                const m = 1 - t;
+                const m2 = m * m, t2 = t * t;
+                return [
+                    m2 * m * P0[0] + 3 * m2 * t * P1[0] + 3 * m * t2 * P2[0] + t2 * t * P3[0],
+                    m2 * m * P0[1] + 3 * m2 * t * P1[1] + 3 * m * t2 * P2[1] + t2 * t * P3[1],
+                    m2 * m * P0[2] + 3 * m2 * t * P1[2] + 3 * m * t2 * P2[2] + t2 * t * P3[2]
+                ];
+            };
+            const evalDB = t => {
+                const m = 1 - t;
+                return [
+                    3 * m * m * (P1[0] - P0[0]) + 6 * m * t * (P2[0] - P1[0]) + 3 * t * t * (P3[0] - P2[0]),
+                    3 * m * m * (P1[1] - P0[1]) + 6 * m * t * (P2[1] - P1[1]) + 3 * t * t * (P3[1] - P2[1]),
+                    3 * m * m * (P1[2] - P0[2]) + 6 * m * t * (P2[2] - P1[2]) + 3 * t * t * (P3[2] - P2[2])
+                ];
+            };
+
+            const N_STEPS = 80;
+            const frames = [];
+            let T = norm(evalDB(0));
+            let N = cross([0, 0, 1], T);
+            if (Math.hypot(N[0], N[1], N[2]) < 1e-3) N = cross([1, 0, 0], T);
+            N = norm(N);
+
+            for (let i = 0; i <= N_STEPS; i++) {
+                const t = i / N_STEPS;
+                const pos = evalB(t);
+                T = norm(evalDB(t));
+                N = norm(sub3(N, scale3(T, dot(N, T))));
+                const B = cross(T, N);
+                frames.push({ pos, T, N, B });
+            }
+
+            const sampleFrame = t => {
+                const idx = clamp(t, 0, 1) * N_STEPS;
+                const i0 = Math.min(N_STEPS - 1, Math.floor(idx));
+                const f = idx - i0;
+                const a = frames[i0], b = frames[i0 + 1];
+                const T_ = norm(mix3(a.T, b.T, f));
+                const N_ = norm(sub3(mix3(a.N, b.N, f), scale3(T_, dot(mix3(a.N, b.N, f), T_))));
+                return {
+                    pos: mix3(a.pos, b.pos, f),
+                    T: T_,
+                    N: N_,
+                    B: cross(T_, N_)
+                };
+            };
+
+            // Dense stem tube surface
+            for (let i = 0; i < 4600; i++) {
+                const t = rand();
+                const th = rand() * TAU;
+                const f = sampleFrame(t);
+                const r = rad * (0.86 + 0.32 * t) * (1.0 + 0.14 * Math.exp(-t * t * 180));
+                const radial = add3(scale3(f.N, Math.cos(th)), scale3(f.B, Math.sin(th)));
+                const p = add3(f.pos, scale3(radial, r));
+
+                const diff = Math.max(0, dot(radial, LIGHT)) * 0.85 + Math.max(0, dot(radial, FILL_LIGHT)) * 0.45;
+                const rim = Math.pow(1.0 - Math.abs(radial[2]), 2.0) * 0.28;
+                const sh = (0.36 + 0.74 * diff + rim) * rnd(0.86, 1.14);
+
+                const youngBlush = 1.0 - smooth(0.0, 0.38, t);
+                let col = mix3([0.14, 0.32, 0.065], [0.26, 0.46, 0.12], rand());
+                col = mix3(col, [0.40, 0.16, 0.10], youngBlush * 0.45);
+                const stemBirth = (1.0 - t) * 1.45 + rnd(0.0, 0.06);
+                put(PTS, p, [clamp(col[0] * sh), clamp(col[1] * sh), clamp(col[2] * sh)], [0, 0, 0], rand(), 0, stemBirth);
+                if (i % 50 === 0) surfSamples.push({ p, c: col, kind: 'stem' });
+            }
+
+            // Longitudinal stem vascular lines
+            for (let s = 0; s < 4; s++) {
+                const th = (s * TAU) / 4 + rnd(-0.2, 0.2);
+                for (let k = 0; k < 24; k++) {
+                    const t0 = k / 24, t1 = (k + 1) / 24;
+                    const f0 = sampleFrame(t0), f1 = sampleFrame(t1);
+                    const r0 = rad * (0.86 + 0.32 * t0);
+                    const r1 = rad * (0.86 + 0.32 * t1);
+                    const p0 = add3(f0.pos, scale3(add3(scale3(f0.N, Math.cos(th)), scale3(f0.B, Math.sin(th))), r0));
+                    const p1 = add3(f1.pos, scale3(add3(scale3(f1.N, Math.cos(th)), scale3(f1.B, Math.sin(th))), r1));
+                    putSeg(VEIN, p0, p1, [0.12, 0.26, 0.06], [0.18, 0.32, 0.08], [0, 0, 0], [0, 0, 0], rand(), 0, 0, (1.0 - t0) * 1.45);
+                }
+            }
+
+            // Authentic laterally-compressed, downward-hooked rose prickles (thorns)
+            const numThorns = 8;
+            for (let k = 0; k < numThorns; k++) {
+                const t = 0.16 + (k / numThorns) * 0.68 + rnd(-0.025, 0.025);
+                const f = sampleFrame(t);
+                const th = k * GOLDEN_ANGLE + rnd(-0.3, 0.3);
+                const Rdir = norm(add3(scale3(f.N, Math.cos(th)), scale3(f.B, Math.sin(th))));
+                const Sdir = norm(cross(f.T, Rdir));
+                const rBase = rad * (0.86 + 0.32 * t);
+                const thornBaseBirth = (1.0 - t) * 1.45 + 0.12;
+
+                for (let j = 0; j < 190; j++) {
+                    const u = Math.pow(rand(), 0.78);
+                    const ang = rand() * TAU;
+                    const axialScale = rad * 2.1 * Math.pow(1.0 - u, 1.35);
+                    const sideScale = rad * 0.52 * Math.pow(1.0 - u, 1.55);
+                    const reach = rBase * 0.85 + rad * 3.1 * u;
+                    const hook = rad * 1.45 * u * u; // curves downward toward root (+T)
+
+                    const p = add3(
+                        add3(f.pos, scale3(Rdir, reach)),
+                        add3(
+                            scale3(f.T, hook + Math.cos(ang) * axialScale),
+                            scale3(Sdir, Math.sin(ang) * sideScale)
+                        )
+                    );
+                    const c = mix3([0.28, 0.34, 0.09], [0.62, 0.13, 0.12], smooth(0.22, 0.92, u));
+                    const sh = 0.62 + 0.48 * Math.max(0, dot(Rdir, LIGHT) * 0.8 + dot(Rdir, FILL_LIGHT) * 0.4);
+                    put(PTS, p, [clamp(c[0] * sh), clamp(c[1] * sh), clamp(c[2] * sh)], [0, 0, 0], rand(), 0, thornBaseBirth + u * 0.25);
+                }
+            }
+
+            return sampleFrame;
+        }
+
+        /**
+         * Single serrated rose leaflet with sunken midrib, arcuate lateral veins, and glossy highlight.
+         */
+        function addLeaflet(origin, axis, az, L, revealBase = 1.2) {
+            const fr = frame(origin, axis);
+            const ca = Math.cos(az), sa = Math.sin(az);
+            const W = L * 0.32;
+
+            const darkLeaf = [0.065, 0.22, 0.045];
+            const midLeaf = [0.18, 0.44, 0.10];
+            const brightLeaf = [0.36, 0.62, 0.18];
+            const veinCol = [0.46, 0.68, 0.24];
+            const edgeBlush = [0.54, 0.14, 0.11];
+
+            const evalLeaf = (u, v) => {
+                const av = Math.abs(v);
+                // Serrated margin teeth peaking sharply between u=0.14 and u=0.94
+                const sawWave = Math.sin(u * 54.0);
+                const teeth = 1.0 + 0.068 * Math.pow(Math.max(0, sawWave), 1.4) * smooth(0.12, 0.92, u);
+                // Ovate-acuminate silhouette (broad rounded base tapering to sharp acuminate apex)
+                const shape = Math.pow(Math.sin(Math.PI * Math.pow(u, 0.64)), 0.62);
+                const width = W * shape * teeth;
+                const r = L * u;
+                const side = v * width;
+                const fold = W * 0.19 * av;
+                const arch = -L * 0.21 * u * u + L * 0.055 * Math.sin(u * Math.PI);
+                return [ca * r - sa * side, sa * r + ca * side, fold + arch];
+            };
+
+            const nPts = Math.floor(4200 * clamp(L / 0.55, 0.65, 1.4));
+            for (let i = 0; i < nPts; i++) {
+                const u = Math.pow(rand(), 0.76);
+                const v = rnd(-1, 1);
+                const av = Math.abs(v);
+                const P = evalLeaf(u, v);
+                const wp = fr.pt(P);
+
+                const localN = norm([-ca * 0.22 * u - sa * v * 0.25, -sa * 0.22 * u + ca * v * 0.25, 1.0]);
+                const wn = norm(fr.dir(localN));
+                const diff = Math.max(0, dot(wn, LIGHT)) * 0.85 + Math.max(0, dot(wn, FILL_LIGHT)) * 0.42;
+                const halfVec = norm(add3(LIGHT, [0, 0, 1]));
+                const spec = Math.pow(Math.max(0, dot(wn, halfVec)), 16.0);
+
+                let col = mix3(darkLeaf, midLeaf, 0.28 + 0.65 * u);
+                col = mix3(col, brightLeaf, smooth(0.32, 1.0, av) * 0.38 + rand() * 0.14);
+
+                const midrib = 1.0 - smooth(0.0, 0.048, av);
+                const latVein = Math.pow(Math.max(0, Math.sin((u * 13.0 - av * 4.2) * Math.PI)), 12.0) * (1.0 - av);
+                col = mix3(col, veinCol, Math.max(midrib * 0.85, latVein * 0.50));
+                col = mix3(col, edgeBlush, smooth(0.86, 1.0, av) * 0.42);
+
+                const sh = (0.40 + 0.70 * diff + spec * 0.60) * rnd(0.88, 1.12);
+                const bTime = revealBase + u * 0.55 + av * 0.14;
+                put(PTS, wp, [clamp(col[0] * sh), clamp(col[1] * sh), clamp(col[2] * sh)], [0, 0, 0], rand(), spec > 0.50 ? 0.5 : 0, bTime);
+                if (i % 22 === 0) surfSamples.push({ p: wp, c: col, kind: 'leaf' });
+            }
+
+            // Crisp leaflet midrib & serrated edge contour lines
+            const steps = 16;
+            for (let k = 0; k < steps; k++) {
+                const u0 = k / steps, u1 = (k + 1) / steps;
+                const bTime = revealBase + u1 * 0.55;
+                putSeg(VEIN, fr.pt(evalLeaf(u0, 0)), fr.pt(evalLeaf(u1, 0)), veinCol, veinCol, [0, 0, 0], [0, 0, 0], rand(), 0, 0, bTime);
+                for (const sgn of [-1, 1]) {
+                    putSeg(VEIN, fr.pt(evalLeaf(u0, sgn)), fr.pt(evalLeaf(u1, sgn)), midLeaf, edgeBlush, [0, 0, 0], [0, 0, 0], rand(), 0, 0, bTime + 0.10);
+                }
+            }
+        }
+
+        /**
+         * Attaches a complete pinnate compound rose leaf (stipules + arched rachis + 3 or 5 leaflets)
+         * directly to a stem frame at parameter t.
+         */
+        function addCompoundLeaf(sampleFrame, t, outWorldDir, scale, numLeaflets = 5) {
+            const sf = sampleFrame(t);
+            const rachisDir = norm(outWorldDir);
+            const rachisLen = 0.76 * scale;
+            const sideDir = norm(cross([0, 0, 1], rachisDir));
+            const nodeBirth = (1.0 - t) * 1.45 + 0.16;
+
+            // Small paired stipules clasping node
+            for (const sgn of [-1, 1]) {
+                const stTip = add3(sf.pos, add3(scale3(rachisDir, 0.11 * scale), scale3(sideDir, sgn * 0.06 * scale)));
+                for (let i = 0; i < 65; i++) {
+                    const u = rand();
+                    const p = mix3(sf.pos, stTip, u);
+                    p[0] += rnd(-0.008, 0.008);
+                    p[1] += rnd(-0.008, 0.008);
+                    put(PTS, p, [0.26, 0.42, 0.12], [0, 0, 0], rand(), 0, nodeBirth + u * 0.16);
+                }
+            }
+
+            // Arched rachis / petiole stalk
+            const evalRachis = u => add3(
+                sf.pos,
+                add3(
+                    scale3(rachisDir, rachisLen * u),
+                    [0, -0.14 * scale * u * u, 0.06 * scale * Math.sin(u * Math.PI)]
+                )
+            );
+            for (let i = 0; i < 380; i++) {
+                const u = rand();
+                const c = evalRachis(u);
+                const r = 0.012 * (1.15 - 0.45 * u);
+                const p = [c[0] + rnd(-r, r), c[1] + rnd(-r, r), c[2] + rnd(-r, r)];
+                put(PTS, p, mix3([0.32, 0.16, 0.09], [0.20, 0.40, 0.10], u), [0, 0, 0], rand(), 0, nodeBirth + u * 0.45);
+            }
+            for (let k = 0; k < 8; k++) {
+                const u1 = (k + 1) / 8;
+                putSeg(VEIN, evalRachis(k / 8), evalRachis(u1), [0.30, 0.18, 0.10], [0.22, 0.42, 0.11], [0, 0, 0], [0, 0, 0], rand(), 0, 0, nodeBirth + u1 * 0.45);
+            }
+
+            // Orient leaf plane toward viewer (+Z via rachisDir x sideDir) so serrated blades display clearly
+            const leafAxis = norm(add3(cross(rachisDir, sideDir), [0, 0.28, 0.45]));
+            const termPos = evalRachis(1.0);
+            const termDir = norm(sub3(termPos, evalRachis(0.75)));
+            const lf = frame(termPos, leafAxis);
+            const projX = dot(termDir, lf.dir([1, 0, 0]));
+            const projY = dot(termDir, lf.dir([0, 1, 0]));
+            const baseAz = Math.atan2(projY, projX);
+
+            // Terminal leaflet (largest)
+            addLeaflet(termPos, leafAxis, baseAz, 0.68 * scale, nodeBirth + 0.42);
+
+            // Lateral opposite leaflet pairs
+            const pairs = numLeaflets >= 5 ? [0.42, 0.70] : [0.58];
+            for (let pIdx = 0; pIdx < pairs.length; pIdx++) {
+                const uNode = pairs[pIdx];
+                const nodePos = evalRachis(uNode);
+                const lScale = scale * (0.46 + 0.09 * pIdx);
+                for (const sgn of [-1, 1]) {
+                    const petioleEnd = add3(nodePos, scale3(sideDir, sgn * 0.03 * scale));
+                    addLeaflet(petioleEnd, leafAxis, baseAz + sgn * 1.15, lScale, nodeBirth + uNode * 0.45);
+                }
+            }
+        }
+
+        function buildScene() {
+            const root = [0.05, -2.55, -0.32];
+
+            const blooms = [
+                { c: [-0.60, 0.76, 0.06], a: [-0.54, 0.24, 0.80], L: 1.12, hero: false },
+                { c: [0.58, 0.12, 0.28], a: [0.18, 0.06, 0.98], L: 1.22, hero: true },
+                { c: [-0.56, -0.78, 0.16], a: [-0.34, -0.38, 0.86], L: 1.14, hero: false }
+            ];
+            const bud = { c: [0.34, 1.22, -0.20], a: [0.22, 0.92, 0.32], L: 0.74 };
+
+            const stemSamplers = [];
+
+            const attachStem = (head, midBias, rad) => {
+                const ax = norm(head.a);
+                // Join smoothly at base of urn receptacle
+                const p0 = sub3(head.c, scale3(ax, head.L * 0.19));
+                const p1 = sub3(p0, scale3(ax, 0.62));
+                const p2 = [
+                    p0[0] * 0.45 + root[0] * 0.55 + midBias[0],
+                    p0[1] * 0.35 + root[1] * 0.65 + midBias[1],
+                    p0[2] * 0.45 + root[2] * 0.55 + midBias[2]
+                ];
+                return addStem(p0, p1, p2, root, rad);
+            };
+
+            PTS = PTS_STEM;
+            stemSamplers.push(attachStem(blooms[0], [-0.14, 0.10, -0.18], 0.034));
+            stemSamplers.push(attachStem(blooms[1], [0.18, -0.05, -0.12], 0.036));
+            stemSamplers.push(attachStem(blooms[2], [-0.16, -0.12, -0.14], 0.034));
+            stemSamplers.push(attachStem(bud, [0.12, 0.22, -0.22], 0.030));
+
+            // Compound pinnate leaves fanning cleanly outward into silhouette negative space
+            PTS = PTS_LEAF;
+            addCompoundLeaf(stemSamplers[0], 0.34, [-0.96, 0.04, -0.06], 0.90, 5);
+            addCompoundLeaf(stemSamplers[0], 0.64, [-0.92, -0.26, 0.08], 0.80, 3);
+            addCompoundLeaf(stemSamplers[1], 0.34, [0.96, 0.18, -0.08], 0.92, 5);
+            addCompoundLeaf(stemSamplers[1], 0.58, [0.88, -0.34, 0.22], 0.94, 5);
+            addCompoundLeaf(stemSamplers[2], 0.44, [-0.72, -0.58, 0.28], 0.88, 3);
+            addCompoundLeaf(stemSamplers[3], 0.24, [0.84, 0.38, -0.05], 0.76, 3);
+            addCompoundLeaf(stemSamplers[3], 0.50, [0.86, -0.18, -0.08], 0.86, 5);
+
+            // Build rosebud and 3 full rose blooms (staggered spiral reveal)
+            PTS = PTS_BUD;
+            addBud(bud.c, bud.a, bud.L, 2.05);
+
+            PTS = PTS_R0;
+            addRose(blooms[0].c, blooms[0].a, blooms[0].L, blooms[0].hero, 1.95);
+            PTS = PTS_R1;
+            addRose(blooms[1].c, blooms[1].a, blooms[1].L, blooms[1].hero, 1.60);
+            PTS = PTS_R2;
+            addRose(blooms[2].c, blooms[2].a, blooms[2].L, blooms[2].hero, 2.25);
+
+            // Ethereal atmospheric silk "point-lines" weaving across the blooms & foliage
+            const bins = new Map();
+            const bh = 0.024;
+            for (let i = 0; i < surfSamples.length; i++) {
+                const p = surfSamples[i].p;
+                const k = Math.floor(p[1] / bh);
+                if (!bins.has(k)) bins.set(k, []);
+                bins.get(k).push(i);
+            }
+
+            let made = 0;
+            let guard = 0;
+            while (made < 4800 && guard++ < 200000) {
+                const sa = surfSamples[(rand() * surfSamples.length) | 0];
+                const row = bins.get(Math.floor(sa.p[1] / bh) + ((rand() * 3) | 0) - 1);
+                if (!row) continue;
+                const sb = surfSamples[row[(rand() * row.length) | 0]];
+                const dx = Math.abs(sa.p[0] - sb.p[0]);
+                const dz = Math.abs(sa.p[2] - sb.p[2]);
+                if (dx < 0.18 || dx > 1.08 || dz > 0.65) continue;
+
+                const zBack = Math.min(sa.p[2], sb.p[2]) - rnd(0.14, 0.42);
+                const g = rnd(0.32, 0.88);
+                const col = [g, g * 0.86, g * 0.90];
+                const yNorm = clamp((sa.p[1] + 2.2) / 3.8, 0, 1);
+                putSeg(
+                    CONN,
+                    [sa.p[0], sa.p[1], zBack],
+                    [sb.p[0], sb.p[1], zBack],
+                    col,
+                    col,
+                    [0, 0, 0],
+                    [0, 0, 0],
+                    rand(),
+                    0,
+                    0,
+                    2.6 + yNorm * 1.45 + rnd(0, 0.35)
+                );
+                made++;
+            }
+
+            // Subtle floating ambient pollen/light motes breathing gently around the bouquet
+            for (let i = 0; i < 120; i++) {
+                const mp = [rnd(-1.35, 1.35), rnd(-1.45, 1.75), rnd(-0.75, 0.85)];
+                const mc = rand() < 0.72
+                    ? [rnd(0.75, 1.0), rnd(0.24, 0.46), rnd(0.30, 0.48)]
+                    : [rnd(0.88, 1.0), rnd(0.74, 0.88), rnd(0.55, 0.74)];
+                put(MOTE, mp, mc, [rnd(-0.04, 0.04), rnd(0.02, 0.06), rnd(-0.04, 0.04)], rand(), 2, rnd(0.1, 3.6));
+            }
+        }
+
+        buildScene();
+
+        // Background radial nocturnal velvet vignette shader
+        const BG_VS = `
+            attribute vec2 aQuad;
+            varying vec2 vUv;
+            void main() {
+                vUv = aQuad * 0.5 + 0.5;
+                gl_Position = vec4(aQuad, 0.999, 1.0);
+            }
+        `;
+        const BG_FS = `
+            precision mediump float;
+            varying vec2 vUv;
+            uniform float uAsp;
+            void main() {
+                vec2 d = (vUv - vec2(0.5, 0.52)) * vec2(uAsp, 1.0);
+                float r = length(d);
+                vec3 centerCol = vec3(0.055, 0.008, 0.018);
+                vec3 edgeCol   = vec3(0.008, 0.002, 0.005);
+                vec3 col = mix(centerCol, edgeCol, smoothstep(0.0, 0.88, r));
+                gl_FragColor = vec4(col, 1.0);
+            }
+        `;
+
+        // Main 3D Point-Lines shader
+        const VS = `
+            attribute vec3 aPos;
+            attribute vec3 aCol;
+            attribute vec3 aVec;
+            attribute vec3 aSF;
+
+            uniform mat3 uR;
+            uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair, uIsPoint, uCamDist;
+
+            varying vec4 vC;
+            varying float vIsPoint;
+            varying float vFlag;
+
+            vec3 flow(vec3 p, float t) {
+                return vec3(
+                    sin(p.y * 1.9 + t * 0.55) + 0.6 * sin(p.z * 3.1 + p.x * 1.3 + t * 0.37),
+                    sin(p.x * 2.2 + t * 0.47 + 1.7) + 0.6 * sin(p.z * 2.7 - t * 0.41 + p.y * 0.9),
+                    sin(p.x * 2.9 + p.y * 1.1 + t * 0.43) + 0.6 * sin(p.y * 2.5 - t * 0.52)
+                );
+            }
+
+            void main() {
+                float s = aSF.x;
+                float flag = aSF.y;
+                float birth = aSF.z;
+
+                float age = uT - birth;
+                float prog = smoothstep(0.0, 0.95, age);
+                float swirlDecay = (1.0 - prog) * (1.0 - prog);
+
+                vec3 p = aPos;
+
+                // Dual-frequency organic breathing flow wave (anchored softly near bottom stem)
+                float flowAnchor = smoothstep(-2.6, -1.0, p.y);
+                p += (0.015 + 0.032 * flowAnchor) * flow(p, uT);
+                p += (0.004 + 0.009 * flowAnchor) * flow(p * 3.7 + vec3(4.0), uT * 1.9);
+
+                // Rhythmic floral inhale/exhale petal opening + 3D bud unfurl during reveal
+                float breathCycle = sin(uT * 0.95 + p.y * 0.50) * 1.25;
+                if (flag > 0.15 && flag < 0.60) {
+                    float unfurlOffset = -(1.0 - prog) * 7.5;
+                    p += aVec * (breathCycle + unfurlOffset);
+                }
+
+                // Swirling stardust convergence on reveal
+                if (prog < 0.999) {
+                    float ang = s * 25.13 + uT * 2.8;
+                    p += swirlDecay * 0.32 * vec3(cos(ang), -0.35, sin(ang));
+                }
+
+                if (flag > 1.5) {
+                    // Ambient drifting pollen/dust motes
+                    p += aVec * sin(uT * 0.55 + s * 20.0) * 2.0;
+                    p.y += mod(uT * 0.035 + s, 0.40) - 0.20;
+                } else {
+                    // Shimmering point life vibration
+                    p += 0.0032 * vec3(
+                        sin(uT * 2.3 + s * 90.0),
+                        cos(uT * 2.9 + s * 70.0),
+                        sin(uT * 1.7 + s * 50.0)
+                    );
+                }
+
+                // Animated edge cilia hair tips
+                if (uIsPoint < 0.5 && flag > 0.90) {
+                    vec3 hv = aVec * uHair * (0.7 + 0.5 * sin(uT * 1.4 + s * 40.0));
+                    hv += length(aVec) * 0.4 * vec3(
+                        sin(uT * 2.1 + s * 61.0),
+                        cos(uT * 1.7 + s * 47.0),
+                        sin(uT * 1.3 + s * 29.0)
+                    );
+                    p += hv * prog;
+                }
+
+                vec3 q = uR * p;
+                float w = max(1.4, uCamDist - q.z);
+
+                if (uIsPoint > 0.5 && age <= 0.0) {
+                    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+                    gl_PointSize = 0.0;
+                    vC = vec4(0.0);
+                } else {
+                    gl_Position = vec4(
+                        q.x * uF / uAsp,
+                        (q.y + 0.12) * uF,
+                        (-q.z * 0.13 - uBias) * w,
+                        w
+                    );
+
+                    float spark = exp(-pow((prog - 0.25) * 4.5, 2.0)) * step(0.001, age);
+                    float pScale = flag > 1.5 ? 1.45 : (flag > 0.40 && flag < 0.60 ? 1.18 : 1.0);
+                    pScale *= (0.55 + 0.45 * prog + 0.55 * spark);
+                    gl_PointSize = clamp(uPs * pScale * uCamDist / w, 1.4, 18.0);
+
+                    float depthFade = clamp(1.14 - (w - (uCamDist - 1.2)) * 0.18, 0.46, 1.16);
+                    float breathGlow = flag > 1.5
+                        ? (0.55 + 0.45 * sin(uT * 1.2 + s * 25.0))
+                        : (0.94 + 0.11 * sin(uT * 0.95 + p.y * 0.7 + s * 5.0));
+
+                    vec3 sparkCol = mix(aCol, vec3(1.0, 0.72, 0.78), spark * 0.55);
+                    float lineReveal = smoothstep(0.0, 0.55, age);
+                    float alphaFade = (uIsPoint < 0.5 && flag > 0.90) ? 0.55 : 1.0;
+
+                    vC = vec4(
+                        sparkCol * depthFade * breathGlow * (0.45 + 0.55 * prog + 0.65 * spark),
+                        uAlpha * alphaFade * (uIsPoint < 0.5 ? lineReveal : prog)
+                    );
+                }
+                vIsPoint = uIsPoint;
+                vFlag = flag;
+            }
+        `;
+
+        const FS = `
+            precision mediump float;
+            varying vec4 vC;
+            varying float vIsPoint;
+            varying float vFlag;
+
+            void main() {
+                if (vC.a <= 0.004) discard;
+                if (vIsPoint > 0.5) {
+                    vec2 cxy = 2.0 * gl_PointCoord - 1.0;
+                    float r2 = dot(cxy, cxy);
+                    if (r2 > 1.0) discard;
+                    if (vFlag > 1.5) {
+                        // Soft glowing pollen mote
+                        float glow = exp(-r2 * 3.2);
+                        gl_FragColor = vec4(vC.rgb, vC.a * glow);
+                    } else {
+                        // Velvety spherical shading + safe gamma lift so shadow folds keep rich burgundy depth
+                        float soft = 1.0 - r2 * 0.30 + (vFlag > 0.40 && vFlag < 0.60 ? (1.0 - r2) * 0.25 : 0.0);
+                        vec3 c = pow(max(clamp(vC.rgb * soft, 0.0, 1.0), vec3(1e-4)), vec3(0.86));
+                        gl_FragColor = vec4(c, vC.a);
+                    }
+                } else {
+                    gl_FragColor = vC;
+                }
+            }
+        `;
+
+        function compileShader(type, src) {
+            const s = gl.createShader(type);
+            gl.shaderSource(s, src);
+            gl.compileShader(s);
+            if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+                throw new Error(gl.getShaderInfoLog(s));
+            }
+            return s;
+        }
+
+        function createProgram(vsSrc, fsSrc, attribs) {
+            const p = gl.createProgram();
+            gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vsSrc));
+            gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+            for (let i = 0; i < attribs.length; i++) {
+                gl.bindAttribLocation(p, i, attribs[i]);
+            }
+            gl.linkProgram(p);
+            if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+                throw new Error("Program linking failed: " + gl.getProgramInfoLog(p));
+            }
+            return p;
+        }
+
+        const bgProg = createProgram(BG_VS, BG_FS, ['aQuad']);
+        const bgAspLoc = gl.getUniformLocation(bgProg, 'uAsp');
+        const bgBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, bgBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+        const prog = createProgram(VS, FS, ['aPos', 'aCol', 'aVec', 'aSF']);
+        const U = {};
+        for (const name of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair', 'uIsPoint', 'uCamDist']) {
+            U[name] = gl.getUniformLocation(prog, name);
+        }
+
+        function makeBuffer(arr) {
+            const b = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, b);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+            return { b, n: (arr.length / 12) | 0 };
+        }
+
+        const B = {
+            ptsList: [
+                makeBuffer(PTS_STEM),
+                makeBuffer(PTS_LEAF),
+                makeBuffer(PTS_BUD),
+                makeBuffer(PTS_R0),
+                makeBuffer(PTS_R1),
+                makeBuffer(PTS_R2)
+            ],
+            vein: makeBuffer(VEIN),
+            hair: makeBuffer(HAIR),
+            conn: makeBuffer(CONN),
+            mote: makeBuffer(MOTE)
+        };
+
+        function bindMain(o) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, o.b);
+            const S = 48;
+            gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, S, 0);
+            gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, S, 12);
+            gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, S, 24);
+            gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 3, gl.FLOAT, false, S, 36);
+        }
+
+        let W = 1, H = 1, DPR = 1;
+        function resize() {
+            DPR = Math.min(window.devicePixelRatio || 1, 2);
+            W = window.innerWidth;
+            H = window.innerHeight;
+            cv.width = Math.max(1, Math.floor(W * DPR));
+            cv.height = Math.max(1, Math.floor(H * DPR));
+            gl.viewport(0, 0, cv.width, cv.height);
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // Interactive hover parallax + drag-to-orbit + scroll zoom
+        const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+        const orbit = { x: 0, y: 0, tx: 0, ty: 0, zoom: 1.0, tZoom: 1.0, dragging: false, lx: 0, ly: 0 };
+
+        cv.addEventListener('pointerdown', e => {
+            orbit.dragging = true;
+            orbit.lx = e.clientX;
+            orbit.ly = e.clientY;
+            cv.setPointerCapture(e.pointerId);
+        });
+        window.addEventListener('pointermove', e => {
+            if (orbit.dragging) {
+                const dx = (e.clientX - orbit.lx) / Math.max(200, W);
+                const dy = (e.clientY - orbit.ly) / Math.max(200, H);
+                orbit.tx += dx * 3.8;
+                orbit.ty = clamp(orbit.ty + dy * 2.8, -1.25, 1.25);
+                orbit.lx = e.clientX;
+                orbit.ly = e.clientY;
+            } else {
+                mouse.tx = (e.clientX / W) * 2 - 1;
+                mouse.ty = (e.clientY / H) * 2 - 1;
+            }
+        });
+        window.addEventListener('pointerup', e => {
+            orbit.dragging = false;
+            try { cv.releasePointerCapture(e.pointerId); } catch (_) {}
+        });
+        cv.addEventListener('wheel', e => {
+            e.preventDefault();
+            orbit.tZoom = clamp(orbit.tZoom * Math.exp(-e.deltaY * 0.0011), 0.65, 2.5);
+        }, { passive: false });
+        cv.addEventListener('dblclick', () => {
+            orbit.x = orbit.tx = 0; orbit.y = orbit.ty = 0; orbit.zoom = orbit.tZoom = 1.0;
+        });
+
+        let paused = false, t = 0, last = performance.now();
+        function replayReveal() {
+            t = 0;
+            paused = false;
+        }
+        document.getElementById('replayBtn').addEventListener('click', replayReveal);
+        window.addEventListener('keydown', e => {
+            if (e.key === ' ') { paused = !paused; e.preventDefault(); }
+            if (e.key === 'b' || e.key === 'B') { replayReveal(); }
+            if (e.key === 'r' || e.key === 'R') { orbit.x = orbit.tx = 0; orbit.y = orbit.ty = 0; orbit.zoom = orbit.tZoom = 1.0; }
+        });
+
+        function frameLoop(now) {
+            const dt = Math.min(0.05, (now - last) / 1000);
+            last = now;
+            if (!paused) t += dt;
+
+            mouse.x += (mouse.tx - mouse.x) * 0.05;
+            mouse.y += (mouse.ty - mouse.y) * 0.05;
+            orbit.x += (orbit.tx - orbit.x) * 0.09;
+            orbit.y += (orbit.ty - orbit.y) * 0.09;
+            orbit.zoom += (orbit.tZoom - orbit.zoom) * 0.10;
+
+            const ay = Math.sin(t * 0.34) * 0.17 + Math.sin(t * 0.15) * 0.06 + mouse.x * 0.30 + orbit.x;
+            const ax = Math.sin(t * 0.24 + 1.0) * 0.065 + mouse.y * 0.18 + orbit.y;
+            const cy = Math.cos(ay), sy = Math.sin(ay);
+            const cx = Math.cos(ax), sx = Math.sin(ax);
+            const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+
+            const asp = cv.width / cv.height;
+            const camDist = 6.4;
+
+            // IMPORTANT: Enable depthMask BEFORE gl.clear() so the depth buffer is actually cleared each frame
+            gl.depthMask(true);
+            gl.clearColor(0.012, 0.003, 0.008, 1.0);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+            // 1. Background nocturnal radial vignette quad
+            gl.disable(gl.DEPTH_TEST);
+            gl.disable(gl.BLEND);
+            gl.depthMask(false);
+            gl.useProgram(bgProg);
+            gl.uniform1f(bgAspLoc, asp);
+            gl.bindBuffer(gl.ARRAY_BUFFER, bgBuf);
+            gl.enableVertexAttribArray(0);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+            gl.disableVertexAttribArray(1);
+            gl.disableVertexAttribArray(2);
+            gl.disableVertexAttribArray(3);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+            // 2. Main 3D Rose Point-Lines scene
+            gl.useProgram(prog);
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthFunc(gl.LEQUAL);
+            gl.depthMask(true);
+
+            gl.uniformMatrix3fv(U.uR, false, R);
+            gl.uniform1f(U.uT, t);
+            gl.uniform1f(U.uAsp, asp);
+            gl.uniform1f(U.uCamDist, camDist);
+            gl.uniform1f(U.uF, camDist * Math.min(1 / 2.26, asp / 1.82) * orbit.zoom);
+            gl.uniform1f(U.uPs, Math.max(2.1, Math.min(cv.height, cv.width * 1.2) / 1000 * 3.05 * Math.pow(orbit.zoom, 0.45)));
+            gl.uniform1f(U.uHair, 1.0 + 0.48 * Math.sin(t * 0.55));
+
+            // Opaque depth-tested velvety points (separate VBO per botanical group)
+            gl.disable(gl.BLEND);
+            gl.uniform1f(U.uAlpha, 1.0);
+            gl.uniform1f(U.uBias, 0.0);
+            gl.uniform1f(U.uIsPoint, 1.0);
+            for (const bufObj of B.ptsList) {
+                bindMain(bufObj);
+                gl.drawArrays(gl.POINTS, 0, bufObj.n);
+            }
+
+            // Blended lines & luminous motes
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+            gl.depthMask(false);
+
+            gl.uniform1f(U.uIsPoint, 0.0);
+            gl.uniform1f(U.uAlpha, 0.17);
+            gl.uniform1f(U.uBias, 0.0);
+            bindMain(B.conn);
+            gl.drawArrays(gl.LINES, 0, B.conn.n);
+
+            gl.uniform1f(U.uAlpha, 0.20);
+            gl.uniform1f(U.uBias, 0.0025);
+            bindMain(B.vein);
+            gl.drawArrays(gl.LINES, 0, B.vein.n);
+
+            gl.uniform1f(U.uAlpha, 0.66);
+            gl.uniform1f(U.uBias, 0.004);
+            bindMain(B.hair);
+            gl.drawArrays(gl.LINES, 0, B.hair.n);
+
+            gl.uniform1f(U.uIsPoint, 1.0);
+            gl.uniform1f(U.uAlpha, 0.72);
+            gl.uniform1f(U.uBias, 0.003);
+            bindMain(B.mote);
+            gl.drawArrays(gl.POINTS, 0, B.mote.n);
+
+            requestAnimationFrame(frameLoop);
+        }
+
+        requestAnimationFrame(frameLoop);
+    </script>
+</body>
+
+</html>

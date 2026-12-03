@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>For Sanskruti ✨</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://gstatic.com" crossorigin>
+  <link href="https://googleapis.com" rel="stylesheet">
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      background: linear-gradient(135deg, #ff9a9e 0%, #fecfef 50%, #f6d365 100%);
+      background-size: 200% 200%;
+      animation: gradientShift 10s ease infinite;
+      font-family: 'Poppins', sans-serif;
+      overflow: hidden;
+      position: relative;
+    }
+
+    @keyframes gradientShift {
+      0% { background-position: 0% 50%; }
+      50% { background-position: 100% 50%; }
+      100% { background-position: 0% 50%; }
+    }
+
+    .floating-item {
+      position: absolute;
+      font-size: 1.5rem;
+      opacity: 0.6;
+      user-select: none;
+      pointer-events: none;
+      animation: floatUp linear infinite;
+    }
+
+    @keyframes floatUp {
+      0% {
+        transform: translateY(110vh) rotate(0deg);
+        opacity: 0;
+      }
+      20% { opacity: 0.7; }
+      80% { opacity: 0.7; }
+      100% {
+        transform: translateY(-10vh) rotate(360deg);
+        opacity: 0;
+      }
+    }
+
+    .card {
+      background: rgba(255, 255, 255, 0.35);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid rgba(255, 255, 255, 0.6);
+      border-radius: 28px;
+      padding: 3rem 2.5rem;
+      max-width: 480px;
+      width: 90%;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.1);
+      z-index: 10;
+      animation: cardEntrance 1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+
+    @keyframes cardEntrance {
+      from {
+        opacity: 0;
+        transform: translateY(30px) scale(0.95);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+      }
+    }
+
+    .badge {
+      display: inline-block;
+      background: rgba(255, 255, 255, 0.6);
+      color: #d6336c;
+      font-size: 0.8rem;
+      font-weight: 600;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      padding: 6px 16px;
+      border-radius: 50px;
+      margin-bottom: 1.2rem;
+    }
+
+    h1 {
+      font-family: 'Playfair Display', serif;
+      font-size: 2.6rem;
+      color: #2b192e;
+      line-height: 1.2;
+      margin-bottom: 1rem;
+    }
+
+    h1 span {
+      color: #d6336c;
+      font-style: italic;
+    }
+
+    p {
+      color: #4a354f;
+      font-size: 1rem;
+      line-height: 1.6;
+      margin-bottom: 2.2rem;
+      font-weight: 300;
+    }
+
+    /* Redirect Button */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: linear-gradient(135deg, #ff5e7e, #d6336c);
+      color: #fff;
+      text-decoration: none;
+      font-size: 1.05rem;
+      font-weight: 600;
+      padding: 15px 34px;
+      border-radius: 50px;
+      box-shadow: 0 10px 25px rgba(214, 51, 108, 0.35);
+      transition: all 0.3s ease;
+      cursor: pointer;
+    }
+
+    .btn:hover {
+      transform: translateY(-4px) scale(1.03);
+      box-shadow: 0 15px 30px rgba(214, 51, 108, 0.5);
+    }
+
+    .btn:active {
+      transform: translateY(-1px) scale(0.99);
+    }
+
+    .btn .icon {
+      transition: transform 0.3s ease;
+    }
+
+    .btn:hover .icon {
+      transform: rotate(25deg) scale(1.2);
+    }
+  </style>
+</head>
+<body>
+
+  <div class="card">
+    <div class="badge">A Little Surprise</div>
+    <h1>Hey <span>Sanskruti</span>,</h1>
+    <p>
+      I didnt know "dj shit" can do this kinda stuff too, dont judge me, I made it in a day lol
+    </p>
+    <a href="flower.html" class="btn">
+      <span>Open Your Surprise</span>
+      <span class="icon">🌸</span>
+    </a>
+  </div>
+
+  <script>
+
+    const symbols = ['🌸', '✨', '🌷', '💮', '🦋'];
+    const body = document.body;
+
+    for (let i = 0; i < 18; i++) {
+      const el = document.createElement('div');
+      el.classList.add('floating-item');
+      el.innerText = symbols[Math.floor(Math.random() * symbols.length)];
+      el.style.left = Math.random() * 100 + 'vw';
+      el.style.animationDuration = (Math.random() * 7 + 8) + 's';
+      el.style.animationDelay = (Math.random() * 5) + 's';
+      el.style.fontSize = (Math.random() * 1 + 1) + 'rem';
+      body.appendChild(el);
+    }
+  </script>
+</body>
+</html>
